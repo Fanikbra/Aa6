@@ -12,7 +12,7 @@
 //   5. Optionally forces RenderDevice::smbFXAntialiasing = 1 (the game's own "FX anti-aliasing" switch).
 //
 // Build: ndk-build (armeabi-v7a).  Load: System.loadLibrary("AuraAA") after "GameEngine" (see README).
-// Config: Android/data/<package>/files/AuraAA.ini   Log: Android/data/<package>/files/AuraAA.log
+// Config: /storage/emulated/0/Telltale/AuraAA.ini   Log: /storage/emulated/0/Telltale/AuraAA.log
 
 #include <jni.h>
 #include <dlfcn.h>
@@ -57,7 +57,7 @@ static_assert(sizeof(void*) == 4, "libGameEngine.so of TWD2 is 32-bit ARM: build
 #define TAG "AuraAA"
 
 // ------------------------------------------------------------------------------------------------ paths / log
-static std::string gDir;          // .../Android/data/<pkg>/files
+static std::string gDir;          // /storage/emulated/0/Telltale
 static std::mutex  gLogMx;
 
 static void LogF(const char* fmt, ...)
@@ -80,19 +80,18 @@ static void ResolveDir()
     FILE* f = fopen("/proc/self/cmdline", "rb");
     if (f) { size_t n = fread(pkg, 1, sizeof pkg - 1, f); pkg[n] = 0; fclose(f); }
     if (!pkg[0]) return;
+    // User-configured shared Telltale directory.
     const char* roots[] = { "/storage/emulated/0", "/sdcard", "/storage/self/primary", "/mnt/sdcard" };
     for (const char* r : roots)
     {
-        std::string d = std::string(r) + "/Android/data/" + pkg + "/files";
+        std::string d = std::string(r) + "/Telltale";
         if (DirExists(d)) { gDir = d; return; }
     }
-    // folder missing: create it (the game normally already did)
+    // Do not silently fall back to Android/data: this build is configured for /Telltale.
     for (const char* r : roots)
     {
-        std::string a = std::string(r) + "/Android/data/" + pkg;
-        std::string d = a + "/files";
-        mkdir(a.c_str(), 0775); mkdir(d.c_str(), 0775);
-        if (DirExists(d)) { gDir = d; return; }
+        std::string d = std::string(r) + "/Telltale";
+        if (mkdir(d.c_str(), 0775) == 0 || DirExists(d)) { gDir = d; return; }
     }
 }
 
