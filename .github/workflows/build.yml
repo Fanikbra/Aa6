@@ -26,8 +26,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK and NDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install Android NDK
         run: sdkmanager "ndk;27.2.12479018"
@@ -53,5 +55,3 @@ jobs:
           name: AuraAA-armv7
           path: build/libs/armeabi-v7a/libAuraAA.so
           if-no-files-found: error
-
-# Trigger a fresh build after the JDK 17 fix.
