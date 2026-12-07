@@ -568,6 +568,8 @@ static void RunNativePass()
 
 static void h_SDL_GL_SwapWindow(void* w)
 {
+    static int frames = 0;
+    if (++frames == 1 || frames == 300) LogF("SwapWindow hook alive, frame %d, nativePass=%d enabled=%d", frames, (int)gCfg.nativePass, (int)gCfg.enabled);
     if (gCfg.enabled && gCfg.nativePass) RunNativePass();
     if (gCfg.enabled && gCfg.forceFXAA)
     {
@@ -690,7 +692,7 @@ extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM*, void*
 {
     ResolveDir();
     LoadCfg();
-    LogF("---- AuraAA loaded, dir='%s' enabled=%d preset=%d quality=%d strength=%.2f", gDir.c_str(), gCfg.enabled, gCfg.preset, gCfg.quality, gCfg.strength);
+    LogF("---- AuraAA BUILD 3 (native pass) loaded, dir='%s' enabled=%d preset=%d quality=%d strength=%.2f", gDir.c_str(), gCfg.enabled, gCfg.preset, gCfg.quality, gCfg.strength);
     if (!gCfg.enabled) return JNI_VERSION_1_6;
     if (!TryInstall())
     {
