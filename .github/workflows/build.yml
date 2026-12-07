@@ -53,3 +53,5 @@ jobs:
           name: AuraAA-armv7
           path: build/libs/armeabi-v7a/libAuraAA.so
           if-no-files-found: error
+
+# Trigger a fresh build after the JDK 17 fix.
