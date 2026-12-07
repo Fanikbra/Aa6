@@ -34,6 +34,7 @@
 
 #include <string>
 #include <map>
+#include <vector>
 #include <unordered_map>
 #include <mutex>
 
@@ -74,26 +75,29 @@ static void LogF(const char* fmt, ...)
 
 static bool DirExists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode); }
 
+static bool FileExists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode); }
+
+static std::string gIniPath;
+
 static void ResolveDir()
 {
-    // package name from /proc/self/cmdline (no JNI: SDL's JNI helpers are not ready this early)
     char pkg[256] = {0};
     FILE* f = fopen("/proc/self/cmdline", "rb");
     if (f) { size_t n = fread(pkg, 1, sizeof pkg - 1, f); pkg[n] = 0; fclose(f); }
-    if (!pkg[0]) return;
     const char* roots[] = { "/storage/emulated/0", "/sdcard", "/storage/self/primary", "/mnt/sdcard" };
-    for (const char* r : roots)
+    std::vector<std::string> cand;
+    for (const char* r : roots) cand.push_back(std::string(r) + "/Telltale");                 // where the game keeps its data
+    if (pkg[0]) for (const char* r : roots) cand.push_back(std::string(r) + "/Android/data/" + pkg + "/files");
+    // 1) the folder that already holds AuraAA.ini wins
+    for (auto& d : cand) if (FileExists(d + "/AuraAA.ini")) { gDir = d; gIniPath = d + "/AuraAA.ini"; return; }
+    // 2) otherwise the first folder that exists (Telltale first)
+    for (auto& d : cand) if (DirExists(d)) { gDir = d; gIniPath = d + "/AuraAA.ini"; return; }
+    // 3) create Android/data/<pkg>/files
+    if (pkg[0]) for (const char* r : roots)
     {
-        std::string d = std::string(r) + "/Android/data/" + pkg + "/files";
-        if (DirExists(d)) { gDir = d; return; }
-    }
-    // folder missing: create it (the game normally already did)
-    for (const char* r : roots)
-    {
-        std::string a = std::string(r) + "/Android/data/" + pkg;
-        std::string d = a + "/files";
-        mkdir(a.c_str(), 0775); mkdir(d.c_str(), 0775);
-        if (DirExists(d)) { gDir = d; return; }
+        std::string a2 = std::string(r) + "/Android/data/" + pkg, d = a2 + "/files";
+        mkdir(a2.c_str(), 0775); mkdir(d.c_str(), 0775);
+        if (DirExists(d)) { gDir = d; gIniPath = d + "/AuraAA.ini"; return; }
     }
 }
 
@@ -116,11 +120,11 @@ struct Cfg
     std::string match = "fxaa";                        // case-insensitive substring of the engine FXAA fragment shader
     std::string shader = "aura_aa46_twd2.fsh";
     std::string sampler;                               // optional manual sampler name
+    std::string path;                                  // optional folder for shader / log / dump
     std::map<std::string, std::string> defs;           // Define.NAME=VALUE
 };
 static Cfg    gCfg;
 static time_t gCfgTime = 0;
-static std::string gIniPath;
 
 static std::string Trim(const std::string& s)
 {
@@ -134,8 +138,7 @@ static bool ToBool(const std::string& v) { std::string l = Lower(v); return !(l 
 
 static void LoadCfg()
 {
-    if (gDir.empty()) return;
-    gIniPath = gDir + "/AuraAA.ini";
+    if (gIniPath.empty()) return;
     std::string txt = ReadFile(gIniPath);
     gCfgTime = MTime(gIniPath);
     if (txt.empty()) return;                           // keep defaults
@@ -167,6 +170,7 @@ static void LoadCfg()
         else if (k == "match")       c.match = Lower(v);
         else if (k == "shader")      c.shader = v;
         else if (k == "sampler")     c.sampler = v;
+        else if (k == "path")        c.path = v;
         else if (k.compare(0, 7, "define.") == 0)
         {
             std::string name = ln.substr(7, eq - 7); name = Trim(name);
@@ -178,6 +182,7 @@ static void LoadCfg()
     if (c.quality > 4) c.quality = 4;
     if (c.scale < 0.1f) c.scale = 0.1f;
     gCfg = c;
+    if (!c.path.empty() && c.path != gDir && DirExists(c.path)) { gDir = c.path; LogF("Path= in ini: shader / log / dump folder is now %s", gDir.c_str()); }
 }
 
 // ------------------------------------------------------------------------------------------------ original GL / SDL
@@ -692,7 +697,7 @@ extern "C" __attribute__((visibility("default"))) jint JNI_OnLoad(JavaVM*, void*
 {
     ResolveDir();
     LoadCfg();
-    LogF("---- AuraAA BUILD 3 (native pass) loaded, dir='%s' enabled=%d preset=%d quality=%d strength=%.2f", gDir.c_str(), gCfg.enabled, gCfg.preset, gCfg.quality, gCfg.strength);
+    LogF("---- AuraAA BUILD 4 loaded, ini='%s' dir='%s' enabled=%d preset=%d quality=%d strength=%.2f", gIniPath.c_str(), gDir.c_str(), gCfg.enabled, gCfg.preset, gCfg.quality, gCfg.strength);
     if (!gCfg.enabled) return JNI_VERSION_1_6;
     if (!TryInstall())
     {
