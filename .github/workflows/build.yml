@@ -1,0 +1,49 @@
+name: Build AURA AA (ARMv7)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Android.mk'
+      - 'Application.mk'
+      - 'aura_hook.cpp'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK
+        run: sdkmanager "ndk;27.2.12479018"
+
+      - name: Build armeabi-v7a library
+        run: |
+          "$ANDROID_HOME/ndk/27.2.12479018/ndk-build" \
+            NDK_PROJECT_PATH=. \
+            APP_BUILD_SCRIPT=Android.mk \
+            NDK_APPLICATION_MK=Application.mk \
+            NDK_OUT=build/obj \
+            NDK_LIBS_OUT=build/libs
+
+      - name: Verify output
+        run: |
+          test -f build/libs/armeabi-v7a/libAuraAA.so
+          file build/libs/armeabi-v7a/libAuraAA.so
+          readelf -h build/libs/armeabi-v7a/libAuraAA.so
+
+      - name: Upload libAuraAA.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuraAA-armv7
+          path: build/libs/armeabi-v7a/libAuraAA.so
+          if-no-files-found: error
