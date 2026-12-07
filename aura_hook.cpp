@@ -12,7 +12,7 @@
 //   5. Optionally forces RenderDevice::smbFXAntialiasing = 1 (the game's own "FX anti-aliasing" switch).
 //
 // Build: ndk-build (armeabi-v7a).  Load: System.loadLibrary("AuraAA") after "GameEngine" (see README).
-// Config: /storage/emulated/0/Telltale/AuraAA.ini   Log: /storage/emulated/0/Telltale/AuraAA.log
+// Config: Android/data/<package>/files/AuraAA.ini   Log: Android/data/<package>/files/AuraAA.log
 
 #include <jni.h>
 #include <dlfcn.h>
@@ -29,6 +29,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <GLES2/gl2.h>
+#include <EGL/egl.h>
 #include <android/log.h>
 
 #include <string>
@@ -57,7 +58,7 @@ static_assert(sizeof(void*) == 4, "libGameEngine.so of TWD2 is 32-bit ARM: build
 #define TAG "AuraAA"
 
 // ------------------------------------------------------------------------------------------------ paths / log
-static std::string gDir;          // /storage/emulated/0/Telltale
+static std::string gDir;          // .../Android/data/<pkg>/files
 static std::mutex  gLogMx;
 
 static void LogF(const char* fmt, ...)
@@ -80,18 +81,19 @@ static void ResolveDir()
     FILE* f = fopen("/proc/self/cmdline", "rb");
     if (f) { size_t n = fread(pkg, 1, sizeof pkg - 1, f); pkg[n] = 0; fclose(f); }
     if (!pkg[0]) return;
-    // User-configured shared Telltale directory.
     const char* roots[] = { "/storage/emulated/0", "/sdcard", "/storage/self/primary", "/mnt/sdcard" };
     for (const char* r : roots)
     {
-        std::string d = std::string(r) + "/Telltale";
+        std::string d = std::string(r) + "/Android/data/" + pkg + "/files";
         if (DirExists(d)) { gDir = d; return; }
     }
-    // Do not silently fall back to Android/data: this build is configured for /Telltale.
+    // folder missing: create it (the game normally already did)
     for (const char* r : roots)
     {
-        std::string d = std::string(r) + "/Telltale";
-        if (mkdir(d.c_str(), 0775) == 0 || DirExists(d)) { gDir = d; return; }
+        std::string a = std::string(r) + "/Android/data/" + pkg;
+        std::string d = a + "/files";
+        mkdir(a.c_str(), 0775); mkdir(d.c_str(), 0775);
+        if (DirExists(d)) { gDir = d; return; }
     }
 }
 
@@ -107,7 +109,7 @@ static time_t MTime(const std::string& p) { struct stat st; return stat(p.c_str(
 // ------------------------------------------------------------------------------------------------ config
 struct Cfg
 {
-    bool  enabled = true, forceFXAA = true, forceLinear = true, hwPair = true, flipY = false, dump = false;
+    bool  enabled = true, nativePass = true, replaceEngine = false, forceFXAA = false, forceLinear = true, hwPair = true, flipY = false, dump = false;
     float strength = 1.0f, sharp = 0.4f, scale = 1.0f;
     int   quality = 4, debug = 0, preset = 0;          // preset 0 = high (PCEF + dual run), 1 = medium, 2 = lite
     int   fxType = -1;
@@ -149,6 +151,8 @@ static void LoadCfg()
         std::string k = Lower(Trim(ln.substr(0, eq))), v = Trim(ln.substr(eq + 1));
         if      (k == "enabled")     c.enabled = ToBool(v);
         else if (k == "forcefxaa")   c.forceFXAA = ToBool(v);
+        else if (k == "nativepass")  c.nativePass = ToBool(v);
+        else if (k == "replaceengine") c.replaceEngine = ToBool(v);
         else if (k == "forcelinear") c.forceLinear = ToBool(v);
         else if (k == "hwpair")      c.hwPair = ToBool(v);
         else if (k == "flipy")       c.flipY = ToBool(v);
@@ -287,7 +291,7 @@ static void h_glShaderSource(GLuint sh, GLsizei count, const GLchar* const* str,
         std::lock_guard<std::mutex> lk(gMx);
         gSh.erase(sh);
         if (gCfg.dump) DumpShader(sh, type, src);
-        if (type == GL_FRAGMENT_SHADER && ContainsNoCase(src, gCfg.match))
+        if (type == GL_FRAGMENT_SHADER && gCfg.replaceEngine && ContainsNoCase(src, gCfg.match))
         {
             std::string smp = gCfg.sampler.empty() ? FindSampler(src) : gCfg.sampler;
             if (!smp.empty())
@@ -370,12 +374,21 @@ static void h_glUseProgram(GLuint prog)
     gCur = (it != gPg.end()) ? &it->second : nullptr;
 }
 
-static void PushUniforms(PgInfo& p)
+static void MaybeReloadCfg()
 {
     // live-reload the ini roughly once a second (settings only; shader / preset changes need a restart)
     static struct timespec last = {0, 0};
     struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-    if (now.tv_sec != last.tv_sec) { last = now; if (MTime(gIniPath) != gCfgTime) { Cfg old = gCfg; LoadCfg(); gCfg.preset = old.preset; gCfg.flipY = old.flipY; gCfg.hwPair = old.hwPair; gCfg.shader = old.shader; gCfg.match = old.match; gCfg.defs = old.defs; } }
+    if (now.tv_sec == last.tv_sec) return;
+    last = now;
+    if (MTime(gIniPath) == gCfgTime) return;
+    Cfg old = gCfg; LoadCfg();
+    gCfg.preset = old.preset; gCfg.flipY = old.flipY; gCfg.hwPair = old.hwPair; gCfg.shader = old.shader; gCfg.match = old.match; gCfg.defs = old.defs;
+}
+
+static void PushUniforms(PgInfo& p)
+{
+    MaybeReloadCfg();
 
     GLint vp[4] = {0, 0, 0, 0}; glGetIntegerv(GL_VIEWPORT, vp);
     if (vp[2] <= 0 || vp[3] <= 0) return;
@@ -426,8 +439,136 @@ static unsigned char* gSmbFXAA = nullptr;   // RenderDevice::smbFXAntialiasing
 static unsigned char* gFXOn = nullptr;      // T3AfterEffectManager::mFXAfterEffectsOn
 static int*           gFXType = nullptr;    // RenderDevice::smFXAntialiaseType
 
+// ------------------------------------------------------------------------------------------------ independent final pass
+// Works without the engine's own FXAA effect: right before the buffer swap the finished frame is copied into a texture
+// and redrawn through the AURA AA shader (all touched GL state is saved and restored, the engine's state cache stays valid).
+struct NativePass
+{
+    bool tried = false, ok = false;
+    GLuint prog = 0, tex = 0;
+    GLint locSet = -1, locTex = -1, locPix = -1, locVp = -1, locSmp = -1;
+    int w = 0, h = 0, level = 0;
+};
+static NativePass gNP;
+
+static const char* kNativeVS = "attribute vec2 a_pos;\nvoid main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+
+static GLuint MakeShader(GLenum type, const std::string& src)
+{
+    GLuint sh = glCreateShader(type);
+    const char* p = src.c_str(); glShaderSource(sh, 1, &p, nullptr); glCompileShader(sh);
+    GLint ok = 0; glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) { char log[1024] = {0}; GLsizei n = 0; glGetShaderInfoLog(sh, sizeof log - 1, &n, log); LogF("native pass: shader compile failed: %s", log); glDeleteShader(sh); return 0; }
+    return sh;
+}
+
+static bool BuildNative(int level)
+{
+    std::string fs = BuildShader("uTex", level);
+    if (fs.empty()) return false;
+    GLuint v = MakeShader(GL_VERTEX_SHADER, kNativeVS); if (!v) return false;
+    GLuint f = MakeShader(GL_FRAGMENT_SHADER, fs);      if (!f) { glDeleteShader(v); return false; }
+    GLuint p = glCreateProgram();
+    glAttachShader(p, v); glAttachShader(p, f);
+    glBindAttribLocation(p, 0, "a_pos");
+    glLinkProgram(p);
+    glDeleteShader(v); glDeleteShader(f);
+    GLint ok = 0; glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) { char log[1024] = {0}; GLsizei n = 0; glGetProgramInfoLog(p, sizeof log - 1, &n, log); LogF("native pass: link failed: %s", log); glDeleteProgram(p); return false; }
+    gNP.prog = p; gNP.level = level;
+    gNP.locSet = glGetUniformLocation(p, "u_setting");
+    gNP.locTex = glGetUniformLocation(p, "u_texelDelta");
+    gNP.locPix = glGetUniformLocation(p, "u_pixelDelta");
+    gNP.locVp  = glGetUniformLocation(p, "u_aura_vp");
+    gNP.locSmp = glGetUniformLocation(p, "uTex");
+    return true;
+}
+
+static void RunNativePass()
+{
+    if (gNP.tried && !gNP.ok) return;
+    EGLSurface surf = eglGetCurrentSurface(EGL_DRAW);
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    EGLint W = 0, H = 0;
+    if (surf == EGL_NO_SURFACE || !eglQuerySurface(dpy, surf, EGL_WIDTH, &W) || !eglQuerySurface(dpy, surf, EGL_HEIGHT, &H) || W < 8 || H < 8) return;
+
+    // ---- save state
+    GLint oProg, oAB, oFB, oAct, oTex, oVP[4], oSC[4], oAttEn[16] = {0};
+    GLboolean oCM[4];
+    glGetIntegerv(GL_CURRENT_PROGRAM, &oProg); glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oAB);
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oFB); glGetIntegerv(GL_ACTIVE_TEXTURE, &oAct);
+    glGetIntegerv(GL_VIEWPORT, oVP); glGetIntegerv(GL_SCISSOR_BOX, oSC); glGetBooleanv(GL_COLOR_WRITEMASK, oCM);
+    GLboolean eBlend = glIsEnabled(GL_BLEND), eDepth = glIsEnabled(GL_DEPTH_TEST), eCull = glIsEnabled(GL_CULL_FACE),
+              eScis = glIsEnabled(GL_SCISSOR_TEST), eSten = glIsEnabled(GL_STENCIL_TEST), eDith = glIsEnabled(GL_DITHER);
+    GLint maxAtt = 8; glGetIntegerv(GL_MAX_VERTEX_ATTRIBS, &maxAtt); if (maxAtt > 16) maxAtt = 16;
+    for (int i = 0; i < maxAtt; ++i) glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &oAttEn[i]);
+    GLint a0Size, a0Type, a0Norm, a0Stride, a0Buf; void* a0Ptr = nullptr;
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &a0Size); glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &a0Type);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &a0Norm); glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &a0Stride);
+    glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &a0Buf); glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &a0Ptr);
+    glActiveTexture(GL_TEXTURE0); glGetIntegerv(GL_TEXTURE_BINDING_2D, &oTex);
+
+    // ---- build once
+    if (!gNP.tried)
+    {
+        gNP.tried = true;
+        int first = gCfg.preset >= 2 ? 1 : 0;
+        for (int lv = first; lv <= 1 && !gNP.ok; ++lv) gNP.ok = BuildNative(lv);
+        if (gNP.ok) { glGenTextures(1, &gNP.tex); LogF("native pass ready: %dx%d, level %d (0 = configured, 1 = lite)", (int)W, (int)H, gNP.level); }
+        else LogF("native pass: could not build the shader - AURA AA inactive");
+    }
+    if (gNP.ok)
+    {
+        MaybeReloadCfg();
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, W, H);
+        glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST); glDisable(GL_DITHER);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBindTexture(GL_TEXTURE_2D, gNP.tex);
+        if (gNP.w != W || gNP.h != H)
+        {
+            glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, W, H, 0);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            gNP.w = W; gNP.h = H;
+        }
+        else glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
+
+        glUseProgram(gNP.prog);
+        if (gNP.locSmp >= 0) glUniform1i(gNP.locSmp, 0);
+        if (gNP.locVp  >= 0) glUniform4f(gNP.locVp, 0.0f, 0.0f, 1.0f / W, 1.0f / H);
+        if (gNP.locTex >= 0) glUniform2f(gNP.locTex, 1.0f / W, 1.0f / H);
+        if (gNP.locPix >= 0) glUniform2f(gNP.locPix, 1.0f / W, 1.0f / H);
+        int cap = gNP.level >= 1 || gCfg.preset >= 2 ? 2 : (gCfg.preset == 1 ? 3 : 4);
+        int q = gCfg.quality < cap ? gCfg.quality : cap;
+        if (gNP.locSet >= 0) glUniform4f(gNP.locSet, gCfg.strength, (float)q, (float)gCfg.debug, gCfg.sharp);
+
+        for (int i = 1; i < maxAtt; ++i) if (oAttEn[i]) glDisableVertexAttribArray(i);
+        static const GLfloat tri[6] = { -1.f, -1.f, 3.f, -1.f, -1.f, 3.f };
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        for (int i = 1; i < maxAtt; ++i) if (oAttEn[i]) glEnableVertexAttribArray(i);
+    }
+
+    // ---- restore state
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)a0Buf);
+    glVertexAttribPointer(0, a0Size ? a0Size : 4, a0Type ? (GLenum)a0Type : GL_FLOAT, (GLboolean)a0Norm, a0Stride, a0Ptr);
+    if (oAttEn[0]) glEnableVertexAttribArray(0); else glDisableVertexAttribArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, (GLuint)oAB);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, (GLuint)oTex); glActiveTexture((GLenum)oAct);
+    glUseProgram((GLuint)oProg);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)oFB);
+    glViewport(oVP[0], oVP[1], oVP[2], oVP[3]); glScissor(oSC[0], oSC[1], oSC[2], oSC[3]);
+    glColorMask(oCM[0], oCM[1], oCM[2], oCM[3]);
+    if (eBlend) glEnable(GL_BLEND); if (eDepth) glEnable(GL_DEPTH_TEST); if (eCull) glEnable(GL_CULL_FACE);
+    if (eScis) glEnable(GL_SCISSOR_TEST); if (eSten) glEnable(GL_STENCIL_TEST); if (eDith) glEnable(GL_DITHER);
+}
+
 static void h_SDL_GL_SwapWindow(void* w)
 {
+    if (gCfg.enabled && gCfg.nativePass) RunNativePass();
     if (gCfg.enabled && gCfg.forceFXAA)
     {
         if (gSmbFXAA) *gSmbFXAA = 1;
