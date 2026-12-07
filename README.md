@@ -6,8 +6,16 @@ libAuraAA.so перехватывает GL-вызовы движка (патч G
 FXAA на aura_aa46_twd2.fsh, сама подаёт ему uniform'ы и читает конфиг из files/.
 
 ## Сборка
-    ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
-Результат: libs/armeabi-v7a/libAuraAA.so -> в APK lib/armeabi-v7a/.
+
+В репозитории настроен GitHub Actions: при push в `main` или вручную через **Actions → Build AURA AA (ARMv7) → Run workflow** собирается библиотека для `armeabi-v7a`.
+
+Локальная сборка из корня репозитория (при установленном Android NDK):
+
+```bash
+ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
+```
+
+Результат: `libs/armeabi-v7a/libAuraAA.so`. В GitHub Actions готовая библиотека прикладывается как artifact `AuraAA-armv7`.
 
 ## Подключение в APK (smali)
 Сразу после строки, где грузится GameEngine:
